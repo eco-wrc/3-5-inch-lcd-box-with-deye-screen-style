@@ -1,0 +1,1343 @@
+# ============================================================================
+#  ESP32-S3 + TFT 3,5" ST7796 (SPI) + enkoder  ->  "LCD BOX" (widok jak Deye)
+#  Dane z Home Assistanta. Ekran 1: falownik (PV / bateria / siec / dom),
+#  ekrany 2-5: magazyn LFP_1 (przeglad + ogniwa), LFP_2 (przeglad + ogniwa).
+#  Obrot w prawo/lewo = nastepny/poprzedni ekran (petla), klik <1s = ekran wl./wyl.,
+#  przytrzymanie >3s = pasek "Jasnosc ekranu" (obrot = +/-20%, znika po 3 s).
+#
+#  PINY (zgodne z podlaczeniem uzytkownika; zmiana w substitutions):
+#     Ekran:   SCL -> GPIO18, SDA -> GPIO17, CS -> GPIO15, DC -> GPIO16,
+#              RST -> GPIO5, BL -> GPIO4, VCC -> 3V3, GND -> GND
+#     Enkoder: S1 -> GPIO11, S2 -> GPIO12, KEY -> GPIO13, GND -> GND, 5V/+ -> 3V3
+# ============================================================================
+
+substitutions:
+  name: lcd-box-35
+  friendly_name: "3.5 LCD BOX"
+
+  # ---- piny ekranu (SPI) ----
+  pin_sck: GPIO18      # SCL
+  pin_mosi: GPIO17     # SDA
+  pin_cs: GPIO15
+  pin_dc: GPIO16
+  pin_rst: GPIO5
+  pin_bl: GPIO4
+
+  # ---- piny enkodera ----
+  pin_enc_s1: GPIO11
+  pin_enc_s2: GPIO12
+  pin_enc_key: GPIO13
+  enc_resolution: "2"          # 1, 2 lub 4 - ile zboczy na jedno "klikniecie" pokretla
+
+  # ---- ustawienia ekranu ----
+  display_rotation: "90"       # 90 lub 270 (gdy obraz do gory nogami)
+  display_invert: "false"      # "true" gdy kolory sa odwrocone (negatyw)
+
+  # ---- encje z Home Assistanta - FALOWNIK DEYE (integracja Solarman) ----
+  # ZMIEN NA SWOJE (Ustawienia -> Urzadzenia -> Solarman -> encje falownika)
+  ent_pv: sensor.deye_6kw_pv_power                 # produkcja PV [W]
+  ent_grid: sensor.deye_6kw_grid_power             # moc sieci [W]
+  ent_grid_voltage: sensor.deye_6kw_grid_frequency # czestotliwosc sieci [Hz] - brak sieci gdy ponizej progu
+  ent_load_power: sensor.deye_6kw_load_power       # moc load [W]
+  ent_inv_bat_power: sensor.deye_6kw_battery_power # moc baterii [W]
+  ent_inv_bat_soc: sensor.deye_6kw_battery         # SOC baterii [%]
+  # Dzienne energie [kWh] - ZMIEN NA SWOJE (Today's Generation / Load / Import / Export)
+  ent_pv_today: sensor.deye_6kw_today_production          # produkcja PV dziś [kWh]
+  ent_load_today: sensor.deye_6kw_today_load_consumption  # zużycie dziś [kWh]
+  ent_grid_import_today: sensor.deye_6kw_today_energy_import  # z sieci dziś [kWh]
+  ent_grid_export_today: sensor.deye_6kw_today_energy_export  # do sieci dziś [kWh]
+  grid_import_sign: "1"        # "1" gdy dodatnia moc sieci = pobor z sieci, "-1" gdy odwrotnie
+  bat_discharge_sign: "1"      # "1" gdy dodatnia moc baterii = ROZLADOWANIE, "-1" gdy odwrotnie
+  grid_min_voltage: "40"       # ponizej tej czestotliwosci [Hz] = brak sieci (Off grid)
+
+  # ---- encje z Home Assistanta - MAGAZYNY (ESP "JKBMS 6x") ----
+  ent_bat_power: sensor.jkbms_6x_total_power      # tylko naglowek ekranu 2 (moc ujemna = rozladowanie)
+  ent_bat_soc: sensor.jkbms_6x_average_soc
+  ent_bat_kwh: sensor.jkbms_6x_capacity_remaining_kwh
+  bms_prefix: jkbms_6x_jkbms_6x_        # sensor.<prefix>1_state_of_charge itd.
+
+  # ---- animacja / skala ----
+  gauge_max_w: "6000"          # koniec skali zegarow [W]
+  flow_threshold_w: "20"       # ponizej tej mocy strzalka "stoi"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: apply_backlight
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  reboot_timeout: 0s          # nie restartuj, gdy HA chwilowo niedostepny (ekran pokaze OFF GRID)
+  encryption:
+    key: !secret lcd_api_key
+
+ota:
+  - platform: esphome
+    # szyfrowanie OTA = klucz api (nie podawaj osobnego klucza)
+
+wifi:
+  id: wifi_comp
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  reboot_timeout: 0s
+  ap:
+    ssid: "3,5' LCD BOX"
+    password: ••••••••
+    manual_ip:
+      static_ip: 192.168.4.1
+      gateway: 192.168.4.1
+      subnet: 255.255.255.0
+  on_ap_start:
+    - logger.log: "HOTSPOT LCD BOX uruchomiony pod adresem 192.168.4.1."
+
+captive_portal:
+
+# czas z Home Assistanta (strefa czasowa jak w HA)
+time:
+  - platform: homeassistant
+    id: ha_time
+
+globals:
+  - id: anim_phase
+    type: int
+    initial_value: "0"
+  - id: bright_mode
+    type: bool
+    initial_value: "false"
+  - id: bright_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: rot_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: screen_off
+    type: bool
+    initial_value: "false"
+  - id: bl_pct               # jasnosc ekranu 20-100% (krok 20%)
+    type: int
+    restore_value: true
+    initial_value: "100"
+
+# ---------------------------------------------------------------- Podswietlenie
+output:
+  - platform: ledc
+    pin: ${pin_bl}
+    id: bl_pwm
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    name: "Podswietlenie"
+    id: backlight
+    output: bl_pwm
+    restore_mode: ALWAYS_OFF      # stan ustawia skrypt apply_backlight przy starcie
+    gamma_correct: 1.0            # liniowo: 20% = 20% wypelnienia PWM
+    default_transition_length: 0s
+
+# ---------------------------------------------------------------- Czcionki
+font:
+  - file: "gfonts://Roboto@700"
+    id: f_big
+    size: 26
+    glyphs: &glyphs " !\"#%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz°ΩĄĆĘŁŃÓŚŹŻąćęłńóśźż"
+  - file: "gfonts://Roboto@700"
+    id: f_huge
+    size: 32
+    glyphs: *glyphs
+  - file: "gfonts://Roboto@700"
+    id: f_med
+    size: 18
+    glyphs: *glyphs
+  - file: "gfonts://Roboto@500"
+    id: f_small
+    size: 14
+    glyphs: *glyphs
+  - file: "gfonts://Roboto@500"
+    id: f_tiny
+    size: 11
+    glyphs: *glyphs
+
+# ---------------------------------------------------------------- Skrypty (jasnosc, obrot enkodera)
+script:
+  # ustawia podswietlenie wg bl_pct i screen_off
+  - id: apply_backlight
+    then:
+      - if:
+          condition:
+            lambda: 'return id(screen_off);'
+          then:
+            - light.turn_off:
+                id: backlight
+                transition_length: 0s
+          else:
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda 'return (id(bl_pct) < 20 ? 20 : id(bl_pct)) / 100.0f;'
+                transition_length: 0s
+
+  # jeden krok enkodera: dir = +1 (prawo) / -1 (lewo)
+  - id: knob_step
+    parameters:
+      dir: int
+    then:
+      - lambda: |-
+          if (id(screen_off)) {              // ekran wylaczony: obrot tylko go wlacza
+            id(screen_off) = false;
+            id(apply_backlight).execute();
+            return;
+          }
+          if (id(bright_mode)) {             // pasek jasnosci: +/-20%
+            int p = id(bl_pct) + dir * 20;
+            if (p < 20) p = 20;
+            if (p > 100) p = 100;
+            id(bl_pct) = p;
+            id(bright_ms) = millis();
+            id(apply_backlight).execute();
+            return;
+          }
+          if (dir > 0) id(lcd).show_next_page();   // kolejny ekran (po ostatnim wraca do glownego)
+          else id(lcd).show_prev_page();           // poprzedni ekran (z glownego -> ostatni magazynu)
+binary_sensor:
+  # BOOT / GPIO0:
+  # Jedyna funkcja przycisku: przytrzymanie co najmniej 5 s
+  # uruchamia procedure konfiguracji Wi-Fi i fallback AP.
+# 1. Przycisk BOOT (GPIO0) - przytrzymanie przez 3s uruchamia Access Point
+  - platform: gpio
+    id: esp_boot_btn
+    internal: true
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 3s
+    on_press:
+      then:
+        - logger.log: "Wymuszanie uruchomienia trybu Access Point..."
+        - lambda: |-
+            id(wifi_comp).save_wifi_sta("AP_SETUP_MODE", "12345678");
+              id(wifi_comp).set_ap_timeout(1);
+              id(wifi_comp).disable();
+              id(wifi_comp).clear_sta();
+              id(wifi_comp).enable();
+
+  # 2. Przycisk enkodera (GPIO13) - klik <1s: ekran wł./wył. | >3s: jasność
+  - platform: gpio
+    id: encoder_button
+    internal: true
+    pin:
+      number: ${pin_enc_key}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    on_click:
+      - min_length: 30ms
+        max_length: 1000ms
+        then:
+          - lambda: |-
+              id(bright_mode) = false;
+              id(screen_off) = !id(screen_off);
+              id(apply_backlight).execute();
+    on_multi_click:
+      - timing:
+          - ON for at least 3s
+        then:
+          - lambda: |-
+              id(screen_off) = false;
+              id(bright_mode) = true;
+              id(bright_ms) = millis();
+              id(apply_backlight).execute();
+  - platform: homeassistant
+    id: m1_chg
+    entity_id: binary_sensor.${bms_prefix}1_charging
+    internal: true
+  - platform: homeassistant
+    id: m1_dchg
+    entity_id: binary_sensor.${bms_prefix}1_discharging
+    internal: true
+  - platform: homeassistant
+    id: m1_bal
+    entity_id: binary_sensor.${bms_prefix}1_balancing
+    internal: true
+  - platform: homeassistant
+    id: m2_chg
+    entity_id: binary_sensor.${bms_prefix}2_charging
+    internal: true
+  - platform: homeassistant
+    id: m2_dchg
+    entity_id: binary_sensor.${bms_prefix}2_discharging
+    internal: true
+  - platform: homeassistant
+    id: m2_bal
+    entity_id: binary_sensor.${bms_prefix}2_balancing
+    internal: true
+
+interval:
+  # odświeżanie animacji przepływu (~12,5 fps) + auto-ukrycie paska jasności
+  - interval: 80ms
+    then:
+      - lambda: |-
+          id(anim_phase)++;   // przesuwa czoło fali kropek na ścieżkach energii
+          // pasek jasności znika 3 s po ostatnim ruchu pokrętłem
+          if (id(bright_mode) && (millis() - id(bright_ms) > 3000)) {
+            id(bright_mode) = false;
+          }
+      - if:
+          condition:
+            lambda: 'return !id(screen_off);'
+          then:
+            - component.update: lcd
+# ---------------------------------------------------------------- Enkoder + dane z HA (sensor)
+sensor:
+  - platform: rotary_encoder
+    id: knob
+    internal: true
+    pin_a:
+      number: ${pin_enc_s1}
+      mode: INPUT_PULLUP
+    pin_b:
+      number: ${pin_enc_s2}
+      mode: INPUT_PULLUP
+    resolution: ${enc_resolution}
+    on_clockwise:
+      - if:
+          condition:
+            lambda: |-
+              if (millis() - id(rot_ms) < 120) return false;   // ogranicznik: max ~8 krokow/s (odporne na drgania styku)
+              id(rot_ms) = millis();
+              return true;
+          then:
+            - script.execute:
+                id: knob_step
+                dir: 1
+    on_anticlockwise:
+      - if:
+          condition:
+            lambda: |-
+              if (millis() - id(rot_ms) < 120) return false;
+              id(rot_ms) = millis();
+              return true;
+          then:
+            - script.execute:
+                id: knob_step
+                dir: -1
+
+  - platform: homeassistant
+    id: s_pv
+    entity_id: ${ent_pv}
+    internal: true
+  - platform: homeassistant
+    id: s_load
+    entity_id: ${ent_load_power}
+    internal: true
+  - platform: homeassistant
+    id: s_grid
+    entity_id: ${ent_grid}
+    internal: true
+  - platform: homeassistant
+    id: s_gridv
+    entity_id: ${ent_grid_voltage}
+    internal: true
+  - platform: homeassistant
+    id: s_inv_bat_power
+    entity_id: ${ent_inv_bat_power}
+    internal: true
+  - platform: homeassistant
+    id: s_inv_bat_soc
+    entity_id: ${ent_inv_bat_soc}
+    internal: true
+  # ---- dzienne energie [kWh] (pasek 4 kolumn na dole ekranu falownika) ----
+  - platform: homeassistant
+    id: s_pv_today              # produkcja PV dziś
+    entity_id: ${ent_pv_today}
+    internal: true
+  - platform: homeassistant
+    id: s_load_today            # zużycie (load) dziś
+    entity_id: ${ent_load_today}
+    internal: true
+  - platform: homeassistant
+    id: s_grid_imp_today        # energia pobrana z sieci dziś
+    entity_id: ${ent_grid_import_today}
+    internal: true
+  - platform: homeassistant
+    id: s_grid_exp_today        # energia oddana do sieci dziś
+    entity_id: ${ent_grid_export_today}
+    internal: true
+  # ---- magazyn LFP_1 ----
+  - platform: homeassistant
+    id: m1_tv
+    entity_id: sensor.${bms_prefix}1_total_voltage
+    internal: true
+  - platform: homeassistant
+    id: m1_pw
+    entity_id: sensor.${bms_prefix}1_power
+    internal: true
+  - platform: homeassistant
+    id: m1_cap_set
+    entity_id: sensor.${bms_prefix}1_total_battery_capacity_setting
+    internal: true
+  - platform: homeassistant
+    id: m1_cyc_cap
+    entity_id: sensor.${bms_prefix}1_total_charging_cycle_capacity
+    internal: true
+  - platform: homeassistant
+    id: m1_avg_cell
+    entity_id: sensor.${bms_prefix}1_average_cell_voltage
+    internal: true
+  - platform: homeassistant
+    id: m1_bal_cur
+    entity_id: sensor.${bms_prefix}1_balancing_current
+    internal: true
+  - platform: homeassistant
+    id: m1_min_cell
+    entity_id: sensor.${bms_prefix}1_min_voltage_cell
+    internal: true
+  - platform: homeassistant
+    id: m1_t1
+    entity_id: sensor.${bms_prefix}1_temperature_sensor_1
+    internal: true
+  - platform: homeassistant
+    id: m1_t2
+    entity_id: sensor.${bms_prefix}1_temperature_sensor_2
+    internal: true
+  - platform: homeassistant
+    id: m1_cur
+    entity_id: sensor.${bms_prefix}1_current
+    internal: true
+  - platform: homeassistant
+    id: m1_soc
+    entity_id: sensor.${bms_prefix}1_state_of_charge
+    internal: true
+  - platform: homeassistant
+    id: m1_rem
+    entity_id: sensor.${bms_prefix}1_capacity_remaining
+    internal: true
+  - platform: homeassistant
+    id: m1_cyc_cnt
+    entity_id: sensor.${bms_prefix}1_charging_cycles
+    internal: true
+  - platform: homeassistant
+    id: m1_delta
+    entity_id: sensor.${bms_prefix}1_delta_cell_voltage
+    internal: true
+  - platform: homeassistant
+    id: m1_mos
+    entity_id: sensor.${bms_prefix}1_power_tube_temperature
+    internal: true
+  - platform: homeassistant
+    id: m1_max_cell
+    entity_id: sensor.${bms_prefix}1_max_voltage_cell
+    internal: true
+  - platform: homeassistant
+    id: m1_t3
+    entity_id: sensor.${bms_prefix}1_temperature_sensor_3
+    internal: true
+  - platform: homeassistant
+    id: m1_t4
+    entity_id: sensor.${bms_prefix}1_temperature_sensor_4
+    internal: true
+  - platform: homeassistant
+    id: m1_cv1
+    entity_id: sensor.${bms_prefix}1_cell_voltage_1
+    internal: true
+  - platform: homeassistant
+    id: m1_cr1
+    entity_id: sensor.${bms_prefix}1_cell_resistance_1
+    internal: true
+  - platform: homeassistant
+    id: m1_cv2
+    entity_id: sensor.${bms_prefix}1_cell_voltage_2
+    internal: true
+  - platform: homeassistant
+    id: m1_cr2
+    entity_id: sensor.${bms_prefix}1_cell_resistance_2
+    internal: true
+  - platform: homeassistant
+    id: m1_cv3
+    entity_id: sensor.${bms_prefix}1_cell_voltage_3
+    internal: true
+  - platform: homeassistant
+    id: m1_cr3
+    entity_id: sensor.${bms_prefix}1_cell_resistance_3
+    internal: true
+  - platform: homeassistant
+    id: m1_cv4
+    entity_id: sensor.${bms_prefix}1_cell_voltage_4
+    internal: true
+  - platform: homeassistant
+    id: m1_cr4
+    entity_id: sensor.${bms_prefix}1_cell_resistance_4
+    internal: true
+  - platform: homeassistant
+    id: m1_cv5
+    entity_id: sensor.${bms_prefix}1_cell_voltage_5
+    internal: true
+  - platform: homeassistant
+    id: m1_cr5
+    entity_id: sensor.${bms_prefix}1_cell_resistance_5
+    internal: true
+  - platform: homeassistant
+    id: m1_cv6
+    entity_id: sensor.${bms_prefix}1_cell_voltage_6
+    internal: true
+  - platform: homeassistant
+    id: m1_cr6
+    entity_id: sensor.${bms_prefix}1_cell_resistance_6
+    internal: true
+  - platform: homeassistant
+    id: m1_cv7
+    entity_id: sensor.${bms_prefix}1_cell_voltage_7
+    internal: true
+  - platform: homeassistant
+    id: m1_cr7
+    entity_id: sensor.${bms_prefix}1_cell_resistance_7
+    internal: true
+  - platform: homeassistant
+    id: m1_cv8
+    entity_id: sensor.${bms_prefix}1_cell_voltage_8
+    internal: true
+  - platform: homeassistant
+    id: m1_cr8
+    entity_id: sensor.${bms_prefix}1_cell_resistance_8
+    internal: true
+  - platform: homeassistant
+    id: m1_cv9
+    entity_id: sensor.${bms_prefix}1_cell_voltage_9
+    internal: true
+  - platform: homeassistant
+    id: m1_cr9
+    entity_id: sensor.${bms_prefix}1_cell_resistance_9
+    internal: true
+  - platform: homeassistant
+    id: m1_cv10
+    entity_id: sensor.${bms_prefix}1_cell_voltage_10
+    internal: true
+  - platform: homeassistant
+    id: m1_cr10
+    entity_id: sensor.${bms_prefix}1_cell_resistance_10
+    internal: true
+  - platform: homeassistant
+    id: m1_cv11
+    entity_id: sensor.${bms_prefix}1_cell_voltage_11
+    internal: true
+  - platform: homeassistant
+    id: m1_cr11
+    entity_id: sensor.${bms_prefix}1_cell_resistance_11
+    internal: true
+  - platform: homeassistant
+    id: m1_cv12
+    entity_id: sensor.${bms_prefix}1_cell_voltage_12
+    internal: true
+  - platform: homeassistant
+    id: m1_cr12
+    entity_id: sensor.${bms_prefix}1_cell_resistance_12
+    internal: true
+  - platform: homeassistant
+    id: m1_cv13
+    entity_id: sensor.${bms_prefix}1_cell_voltage_13
+    internal: true
+  - platform: homeassistant
+    id: m1_cr13
+    entity_id: sensor.${bms_prefix}1_cell_resistance_13
+    internal: true
+  - platform: homeassistant
+    id: m1_cv14
+    entity_id: sensor.${bms_prefix}1_cell_voltage_14
+    internal: true
+  - platform: homeassistant
+    id: m1_cr14
+    entity_id: sensor.${bms_prefix}1_cell_resistance_14
+    internal: true
+  - platform: homeassistant
+    id: m1_cv15
+    entity_id: sensor.${bms_prefix}1_cell_voltage_15
+    internal: true
+  - platform: homeassistant
+    id: m1_cr15
+    entity_id: sensor.${bms_prefix}1_cell_resistance_15
+    internal: true
+  - platform: homeassistant
+    id: m1_cv16
+    entity_id: sensor.${bms_prefix}1_cell_voltage_16
+    internal: true
+  - platform: homeassistant
+    id: m1_cr16
+    entity_id: sensor.${bms_prefix}1_cell_resistance_16
+    internal: true
+  # ---- magazyn LFP_2 ----
+  - platform: homeassistant
+    id: m2_tv
+    entity_id: sensor.${bms_prefix}2_total_voltage
+    internal: true
+  - platform: homeassistant
+    id: m2_pw
+    entity_id: sensor.${bms_prefix}2_power
+    internal: true
+  - platform: homeassistant
+    id: m2_cap_set
+    entity_id: sensor.${bms_prefix}2_total_battery_capacity_setting
+    internal: true
+  - platform: homeassistant
+    id: m2_cyc_cap
+    entity_id: sensor.${bms_prefix}2_total_charging_cycle_capacity
+    internal: true
+  - platform: homeassistant
+    id: m2_avg_cell
+    entity_id: sensor.${bms_prefix}2_average_cell_voltage
+    internal: true
+  - platform: homeassistant
+    id: m2_bal_cur
+    entity_id: sensor.${bms_prefix}2_balancing_current
+    internal: true
+  - platform: homeassistant
+    id: m2_min_cell
+    entity_id: sensor.${bms_prefix}2_min_voltage_cell
+    internal: true
+  - platform: homeassistant
+    id: m2_t1
+    entity_id: sensor.${bms_prefix}2_temperature_sensor_1
+    internal: true
+  - platform: homeassistant
+    id: m2_t2
+    entity_id: sensor.${bms_prefix}2_temperature_sensor_2
+    internal: true
+  - platform: homeassistant
+    id: m2_cur
+    entity_id: sensor.${bms_prefix}2_current
+    internal: true
+  - platform: homeassistant
+    id: m2_soc
+    entity_id: sensor.${bms_prefix}2_state_of_charge
+    internal: true
+  - platform: homeassistant
+    id: m2_rem
+    entity_id: sensor.${bms_prefix}2_capacity_remaining
+    internal: true
+  - platform: homeassistant
+    id: m2_cyc_cnt
+    entity_id: sensor.${bms_prefix}2_charging_cycles
+    internal: true
+  - platform: homeassistant
+    id: m2_delta
+    entity_id: sensor.${bms_prefix}2_delta_cell_voltage
+    internal: true
+  - platform: homeassistant
+    id: m2_mos
+    entity_id: sensor.${bms_prefix}2_power_tube_temperature
+    internal: true
+  - platform: homeassistant
+    id: m2_max_cell
+    entity_id: sensor.${bms_prefix}2_max_voltage_cell
+    internal: true
+  - platform: homeassistant
+    id: m2_t3
+    entity_id: sensor.${bms_prefix}2_temperature_sensor_3
+    internal: true
+  - platform: homeassistant
+    id: m2_t4
+    entity_id: sensor.${bms_prefix}2_temperature_sensor_4
+    internal: true
+  - platform: homeassistant
+    id: m2_cv1
+    entity_id: sensor.${bms_prefix}2_cell_voltage_1
+    internal: true
+  - platform: homeassistant
+    id: m2_cr1
+    entity_id: sensor.${bms_prefix}2_cell_resistance_1
+    internal: true
+  - platform: homeassistant
+    id: m2_cv2
+    entity_id: sensor.${bms_prefix}2_cell_voltage_2
+    internal: true
+  - platform: homeassistant
+    id: m2_cr2
+    entity_id: sensor.${bms_prefix}2_cell_resistance_2
+    internal: true
+  - platform: homeassistant
+    id: m2_cv3
+    entity_id: sensor.${bms_prefix}2_cell_voltage_3
+    internal: true
+  - platform: homeassistant
+    id: m2_cr3
+    entity_id: sensor.${bms_prefix}2_cell_resistance_3
+    internal: true
+  - platform: homeassistant
+    id: m2_cv4
+    entity_id: sensor.${bms_prefix}2_cell_voltage_4
+    internal: true
+  - platform: homeassistant
+    id: m2_cr4
+    entity_id: sensor.${bms_prefix}2_cell_resistance_4
+    internal: true
+  - platform: homeassistant
+    id: m2_cv5
+    entity_id: sensor.${bms_prefix}2_cell_voltage_5
+    internal: true
+  - platform: homeassistant
+    id: m2_cr5
+    entity_id: sensor.${bms_prefix}2_cell_resistance_5
+    internal: true
+  - platform: homeassistant
+    id: m2_cv6
+    entity_id: sensor.${bms_prefix}2_cell_voltage_6
+    internal: true
+  - platform: homeassistant
+    id: m2_cr6
+    entity_id: sensor.${bms_prefix}2_cell_resistance_6
+    internal: true
+  - platform: homeassistant
+    id: m2_cv7
+    entity_id: sensor.${bms_prefix}2_cell_voltage_7
+    internal: true
+  - platform: homeassistant
+    id: m2_cr7
+    entity_id: sensor.${bms_prefix}2_cell_resistance_7
+    internal: true
+  - platform: homeassistant
+    id: m2_cv8
+    entity_id: sensor.${bms_prefix}2_cell_voltage_8
+    internal: true
+  - platform: homeassistant
+    id: m2_cr8
+    entity_id: sensor.${bms_prefix}2_cell_resistance_8
+    internal: true
+  - platform: homeassistant
+    id: m2_cv9
+    entity_id: sensor.${bms_prefix}2_cell_voltage_9
+    internal: true
+  - platform: homeassistant
+    id: m2_cr9
+    entity_id: sensor.${bms_prefix}2_cell_resistance_9
+    internal: true
+  - platform: homeassistant
+    id: m2_cv10
+    entity_id: sensor.${bms_prefix}2_cell_voltage_10
+    internal: true
+  - platform: homeassistant
+    id: m2_cr10
+    entity_id: sensor.${bms_prefix}2_cell_resistance_10
+    internal: true
+  - platform: homeassistant
+    id: m2_cv11
+    entity_id: sensor.${bms_prefix}2_cell_voltage_11
+    internal: true
+  - platform: homeassistant
+    id: m2_cr11
+    entity_id: sensor.${bms_prefix}2_cell_resistance_11
+    internal: true
+  - platform: homeassistant
+    id: m2_cv12
+    entity_id: sensor.${bms_prefix}2_cell_voltage_12
+    internal: true
+  - platform: homeassistant
+    id: m2_cr12
+    entity_id: sensor.${bms_prefix}2_cell_resistance_12
+    internal: true
+  - platform: homeassistant
+    id: m2_cv13
+    entity_id: sensor.${bms_prefix}2_cell_voltage_13
+    internal: true
+  - platform: homeassistant
+    id: m2_cr13
+    entity_id: sensor.${bms_prefix}2_cell_resistance_13
+    internal: true
+  - platform: homeassistant
+    id: m2_cv14
+    entity_id: sensor.${bms_prefix}2_cell_voltage_14
+    internal: true
+  - platform: homeassistant
+    id: m2_cr14
+    entity_id: sensor.${bms_prefix}2_cell_resistance_14
+    internal: true
+  - platform: homeassistant
+    id: m2_cv15
+    entity_id: sensor.${bms_prefix}2_cell_voltage_15
+    internal: true
+  - platform: homeassistant
+    id: m2_cr15
+    entity_id: sensor.${bms_prefix}2_cell_resistance_15
+    internal: true
+  - platform: homeassistant
+    id: m2_cv16
+    entity_id: sensor.${bms_prefix}2_cell_voltage_16
+    internal: true
+  - platform: homeassistant
+    id: m2_cr16
+    entity_id: sensor.${bms_prefix}2_cell_resistance_16
+    internal: true
+
+text_sensor:
+  - platform: homeassistant
+    id: m1_time
+    entity_id: sensor.${bms_prefix}1_total_runtime_formatted
+    internal: true
+  - platform: homeassistant
+    id: m2_time
+    entity_id: sensor.${bms_prefix}2_total_runtime_formatted
+    internal: true
+
+# ---------------------------------------------------------------- Ekran
+spi:
+  - id: spi_bus
+    clk_pin: ${pin_sck}
+    mosi_pin: ${pin_mosi}
+
+display:
+  - platform: mipi_spi
+    id: lcd
+    model: ST7796
+    spi_id: spi_bus
+    cs_pin: ${pin_cs}
+    dc_pin: ${pin_dc}
+    reset_pin: ${pin_rst}
+    data_rate: 40MHz
+    invert_colors: ${display_invert}
+    rotation: ${display_rotation}
+    buffer_size: 25%
+    update_interval: never
+    pages:
+      # ===================================================== EKRAN 1: FALOWNIK
+      # Widok jak Deye: 4 zegary (PV / bateria / sieć / dom) + animowane przepływy
+      # + pasek dziennych energii kWh na dole. Wszystkie pozycje ABSOLUTNE (px).
+      - id: page_inverter
+        lambda: |-
+          // ---- kolory ----
+          const Color BG(168, 226, 238);     // tło (jasny błękit)
+          const Color DARK(40, 40, 40);      // tekst / ikony
+          const Color TRACK(120, 120, 120);  // nieaktywna część łuku
+          const Color GREEN(0, 140, 50);     // aktywny łuk / wartości
+          const Color RED(205, 30, 30);      // OFF / Off grid / brak net
+          const Color WHITE(255, 255, 255);
+          const float PI_F = 3.14159265f;
+          const float THR = ${flow_threshold_w};  // próg [W] – poniżej strzałka „stoi”
+          const float GMAX = ${gauge_max_w};      // pełna skala łuku [W]
+          auto nz = [](float v) { return std::isnan(v) ? 0.0f : v; };
+
+          // ---- odczyt mocy z HA (znaki wg substitutions) ----
+          float pv = nz(id(s_pv).state);                                          // produkcja PV [W]
+          float grid = nz(id(s_grid).state) * (${grid_import_sign});              // + = pobór z sieci
+          float bat = nz(id(s_inv_bat_power).state) * (${bat_discharge_sign});    // + = rozładowanie
+          float soc = nz(id(s_inv_bat_soc).state);                                // SOC baterii [%]
+          float load = nz(id(s_load).state);                                      // moc LOAD [W]
+          if (load < 0) load = 0;
+          float gv = id(s_gridv).state;                                           // częstotliwość sieci [Hz]
+          bool net_ok = api::global_api_server->is_connected();                   // połączenie z HA
+          bool inv_on = net_ok && !std::isnan(id(s_inv_bat_soc).state);           // falownik „żywy” w HA
+          bool grid_ok = std::isnan(gv) || gv > ${grid_min_voltage};              // false = Off grid
+          if (!grid_ok) grid = 0;
+          if (!net_ok) { pv = 0; load = 0; bat = 0; }                             // brak net → zeruj przepływy
+
+          it.fill(BG);
+
+          // =====================================================================
+          //  ABSOLUTE LAYOUT (480×320) — strefy bez nachodzenia:
+          //    y   0..28   nagłówek (data / godzina)
+          //    y  30..255  4 zegary + przepływy + ON/OFF  (max Y grafiki = 255)
+          //    y 268..310  pasek 4 kolumn kWh (dzienne energie)
+          //    y 270..320  pasek jasności (nakładka przy long-press enkodera)
+          //  Kółko ON/OFF: środek X = 240 (połowa ekranu), środek Y = średnia AY_T/AY_B
+          // =====================================================================
+          const int ARC_R = 40;                   // promień łuku 270°
+          // środki łuków (X lewy/prawy, Y góra/dół) — górne przesunięte w górę
+          const int AX_L = 68,  AX_R = 412;
+          const int AY_T = 55,  AY_B = 175;
+          // absolutne Y tekstów mocy – NIE offset od cy
+          const int YV_T = 98;                    // wartość kW górnych zegarów
+          const int YV_B = 220;                   // wartość kW dolnych zegarów (kończy się ~y=235)
+          // kółko ON/OFF: pionowa oś = środek ekranu (x=240), y = połowa między górnym a dolnym łukiem
+          const int CX_MID = 240;
+          const int CY_MID = (AY_T + AY_B) / 2;   // (55+175)/2 = 115
+          const int CR_MID = 28;                  // promień kółka
+          // pasek dzienny (zawsze y >= 268)
+          const int Y_DL = 268;                   // etykiety kolumn
+          const int Y_DV = 290;                   // wartości kWh (zielone, większa czcionka)
+
+          // ---- łuk 270° (od 135° do 405°) wypełniany proporcjonalnie do mocy ----
+          auto arc = [&](int cx, int cy, float frac, Color fill) {
+            if (frac < 0) frac = 0;
+            if (frac > 1) frac = 1;
+            for (int a = 0; a <= 270; a += 2) {
+              float ang = (135 + a) * PI_F / 180.0f;
+              int x = cx + (int) roundf(ARC_R * cosf(ang));
+              int y = cy + (int) roundf(ARC_R * sinf(ang));
+              it.filled_circle(x, y, 4, (a < 270 * frac) ? fill : TRACK);
+            }
+          };
+
+          // ---- odczyt mocy: absolutne y_val (wartość + jednostka + skala 0 / GMAX) ----
+          auto readout = [&](int cx, int y_val, float watts) {
+            it.printf(cx, y_val, id(f_med), GREEN, TextAlign::CENTER, "%.2f", fabsf(watts) / 1000.0f);
+            it.printf(cx, y_val + 15, id(f_tiny), DARK, TextAlign::CENTER, "kW");
+            it.printf(cx - 46, y_val - 3, id(f_tiny), DARK, TextAlign::CENTER, "0");
+            it.printf(cx + 46, y_val - 3, id(f_tiny), DARK, TextAlign::CENTER, "%.1f", GMAX / 1000.0f);
+          };
+
+          // ---- ikony (kompaktowe, rysowane wokół absolutnego środka cx,cy) ----
+          auto icon_pv = [&](int cx, int cy) {          // panel + słońce
+            it.filled_circle(cx - 12, cy - 14, 5, DARK);
+            for (int k = 0; k < 8; k++) {
+              float a = k * PI_F / 4.0f;
+              it.line(cx - 12 + (int) (8 * cosf(a)), cy - 14 + (int) (8 * sinf(a)),
+                      cx - 12 + (int) (12 * cosf(a)), cy - 14 + (int) (12 * sinf(a)), DARK);
+            }
+            it.filled_triangle(cx - 18, cy + 14, cx + 18, cy + 14, cx + 12, cy - 2, DARK);
+            it.filled_triangle(cx - 18, cy + 14, cx + 12, cy - 2, cx - 12, cy - 2, DARK);
+            it.line(cx - 14, cy + 6, cx + 14, cy + 6, BG);
+            it.line(cx - 9, cy + 14, cx - 6, cy - 2, BG);
+            it.line(cx, cy + 14, cx, cy - 2, BG);
+            it.line(cx + 9, cy + 14, cx + 6, cy - 2, BG);
+          };
+          auto icon_bat = [&](int cx, int cy) {         // akumulator + błyskawica
+            it.filled_rectangle(cx - 22, cy - 2, 40, 22, DARK);
+            it.filled_rectangle(cx + 18, cy + 4, 4, 10, DARK);
+            it.filled_triangle(cx - 2, cy + 1, cx - 8, cy + 12, cx + 1, cy + 10, WHITE);
+            it.filled_triangle(cx + 2, cy + 18, cx + 8, cy + 8, cx - 1, cy + 9, WHITE);
+          };
+          auto icon_grid = [&](int cx, int cy) {        // słup / sieć energetyczna
+            it.line(cx, cy - 22, cx - 12, cy + 20, DARK);
+            it.line(cx + 1, cy - 22, cx - 11, cy + 20, DARK);
+            it.line(cx, cy - 22, cx + 12, cy + 20, DARK);
+            it.line(cx - 1, cy - 22, cx + 11, cy + 20, DARK);
+            it.line(cx - 16, cy - 10, cx + 16, cy - 10, DARK);
+            it.line(cx - 16, cy - 9, cx + 16, cy - 9, DARK);
+            it.line(cx - 12, cy + 0, cx + 12, cy + 0, DARK);
+            it.line(cx - 8, cy - 10, cx + 6, cy + 0, DARK);
+            it.line(cx + 8, cy - 10, cx - 6, cy + 0, DARK);
+            it.line(cx - 6, cy + 0, cx + 9, cy + 12, DARK);
+            it.line(cx + 6, cy + 0, cx - 9, cy + 12, DARK);
+          };
+          auto icon_home = [&](int cx, int cy) {        // domek
+            it.filled_triangle(cx - 22, cy - 2, cx + 22, cy - 2, cx, cy - 20, DARK);
+            it.filled_rectangle(cx - 17, cy - 2, 34, 22, DARK);
+            it.filled_rectangle(cx - 9, cy + 4, 7, 12, WHITE);
+            it.filled_rectangle(cx + 2, cy + 4, 7, 12, WHITE);
+          };
+
+          // ---- animacja przepływu energii: fala kropek + grot strzałki ----
+          // act=true  → zielona fala biegnie w kierunku przepływu (anim_phase++ co 80 ms)
+          // act=false → szare, nieruchome kropki (brak mocy / Off grid)
+          // fwd=false → odwraca ścieżkę (np. ładowanie baterii: falownik → bat)
+          auto flow = [&](std::vector<std::pair<int, int>> p, bool fwd, bool act, bool arrow) {
+            if (!fwd) std::reverse(p.begin(), p.end());
+
+            // cienka linia-prowadnica (zawsze widoczna ścieżka)
+            for (size_t i = 0; i + 1 < p.size(); i++) {
+              it.line(p[i].first, p[i].second, p[i + 1].first, p[i + 1].second,
+                      act ? Color(100, 160, 120) : Color(140, 150, 155));
+            }
+
+            const int step = 8;                         // gęstsze kropki [px]
+            int total = 0;
+            for (size_t i = 0; i + 1 < p.size(); i++)
+              total += abs(p[i + 1].first - p[i].first) + abs(p[i + 1].second - p[i].second);
+            int ndots = total / step + 1;
+            // czoło fali: anim_phase rośnie co tick → kropki „płyną”
+            int head = id(anim_phase) % (ndots + 6);
+            int travelled = 0;
+            for (size_t i = 0; i + 1 < p.size(); i++) {
+              int x0 = p[i].first, y0 = p[i].second, x1 = p[i + 1].first, y1 = p[i + 1].second;
+              int dx = (x1 > x0) - (x1 < x0), dy = (y1 > y0) - (y1 < y0);
+              int len = abs(x1 - x0) + abs(y1 - y0);
+              int first = ((travelled + step - 1) / step) * step;
+              for (int s = first; s < travelled + len; s += step) {
+                int k = s / step;
+                int d2 = s - travelled;
+                int px = x0 + dx * d2, py = y0 + dy * d2;
+                if (!act) {
+                  // brak przepływu: małe szare kropki
+                  it.filled_circle(px, py, 2, Color(130, 140, 145));
+                } else {
+                  // aktywny przepływ: fala jasności za czołem
+                  int d = head - k;
+                  Color c;
+                  int r = 2;
+                  if (d == 0)      { c = Color(0, 180, 40);  r = 4; }   // czoło – największe, jaskrawe
+                  else if (d == 1) { c = Color(20, 160, 55); r = 3; }
+                  else if (d == 2) { c = Color(50, 155, 80); r = 3; }
+                  else if (d == 3) { c = Color(90, 165, 110); r = 2; }
+                  else if (d == 4) { c = Color(120, 175, 135); r = 2; }
+                  else             { c = Color(145, 185, 155); r = 2; } // ogon / spoczynkowe
+                  it.filled_circle(px, py, r, c);
+                }
+              }
+              travelled += len;
+            }
+            // grot strzałki na końcu ścieżki (kierunek przepływu)
+            if (arrow && act && p.size() >= 2) {
+              size_t n = p.size();
+              int ex = p[n - 1].first, ey = p[n - 1].second;
+              int dx = (ex > p[n - 2].first) - (ex < p[n - 2].first);
+              int dy = (ey > p[n - 2].second) - (ey < p[n - 2].second);
+              int bx = ex - dx * 12, by = ey - dy * 12;
+              it.filled_triangle(ex, ey, bx - dy * 7, by + dx * 7, bx + dy * 7, by - dx * 7, Color(0, 120, 40));
+            }
+          };
+
+          // ---- ścieżki przepływu (L-kształtne, od ikon do kółka ON/OFF) ----
+          std::vector<std::pair<int, int>> p_pv = {{115, 55}, {165, 55}, {165, CY_MID - 8}, {200, CY_MID - 8}};      // PV → falownik
+          std::vector<std::pair<int, int>> p_bat = {{115, 175}, {165, 175}, {165, CY_MID + 12}, {200, CY_MID + 12}};  // bat ↔ falownik
+          std::vector<std::pair<int, int>> p_grid = {{280, CY_MID - 8}, {315, CY_MID - 8}, {315, 55}, {365, 55}};     // falownik ↔ sieć
+          std::vector<std::pair<int, int>> p_home = {{280, CY_MID + 12}, {315, CY_MID + 12}, {315, 175}, {365, 175}}; // falownik → dom
+
+          // PV: zawsze do falownika, gdy produkcja > próg
+          flow(p_pv, true, pv > THR, true);
+          // Bateria: + = rozładowanie (bat→falownik), − = ładowanie (falownik→bat)
+          flow(p_bat, bat > 0, fabsf(bat) > THR, true);
+          // Dom: falownik → load
+          flow(p_home, true, load > THR, true);
+          // Sieć: grid<0 = eksport (→sieć), grid>0 = import (←sieć); Off grid = szare
+          if (grid_ok) {
+            flow(p_grid, grid < 0, fabsf(grid) > THR, true);
+          } else {
+            flow(p_grid, true, false, false);
+          }
+
+          // ---- środek: ON/OFF — x=240 (połowa ekranu), y=CY_MID (połowa między górnym a dolnym łukiem) ----
+          Color mid = inv_on ? GREEN : RED;
+          it.filled_circle(CX_MID, CY_MID, CR_MID, mid);
+          it.filled_circle(CX_MID, CY_MID, CR_MID - 5, BG);
+          it.printf(CX_MID, CY_MID + 1, id(f_big), mid, TextAlign::CENTER, inv_on ? "ON" : "OFF");
+          if (!net_ok) {
+            it.printf(CX_MID, 248, id(f_small), RED, TextAlign::CENTER, "Brak internetu");
+          }
+
+          // ---- data i godzina HH:MM (gora, srodek) ----
+          {
+            auto t = id(ha_time).now();
+            if (t.is_valid()) {
+              it.printf(240, 2, id(f_huge), DARK, TextAlign::TOP_CENTER, "%02d.%02d.%04d", t.day_of_month, t.month, t.year);
+              it.printf(240, 38, id(f_huge), DARK, TextAlign::TOP_CENTER, "%02d:%02d", t.hour, t.minute);
+            } else {
+              it.printf(240, 2, id(f_huge), DARK, TextAlign::TOP_CENTER, "--.--.----");
+              it.printf(240, 38, id(f_huge), DARK, TextAlign::TOP_CENTER, "--:--");
+            }
+          }
+
+          // ---- 4 zegary: łuk + ikona + odczyt (współrzędne absolutne) ----
+          // PV — lewy górny
+          arc(AX_L, AY_T, pv / GMAX, GREEN);
+          icon_pv(AX_L, AY_T + 2);
+          readout(AX_L, YV_T, pv);
+
+          // Bateria — lewy dolny (+ SOC nad ikoną)
+          arc(AX_L, AY_B, fabsf(bat) / GMAX, GREEN);
+          it.printf(AX_L, AY_B - 18, id(f_small), GREEN, TextAlign::CENTER, "%.0f%%", soc);
+          icon_bat(AX_L, AY_B + 2);
+          readout(AX_L, YV_B, bat);
+
+          // Sieć — prawy górny
+          arc(AX_R, AY_T, fabsf(grid) / GMAX, GREEN);
+          icon_grid(AX_R, AY_T + 2);
+          readout(AX_R, YV_T, grid);
+
+          // Dom — prawy dolny
+          arc(AX_R, AY_B, load / GMAX, GREEN);
+          icon_home(AX_R, AY_B + 2);
+          readout(AX_R, YV_B, load);
+
+          // ---- Off grid: napis + czerwony X przy ścieżce sieci ----
+          if (!grid_ok) {
+            it.printf(340, 48, id(f_small), RED, TextAlign::CENTER, "Off grid");
+            for (int o = -1; o <= 1; o++) {
+              it.line(308 + o, CY_MID - 18, 324 + o, CY_MID - 2, RED);
+              it.line(324 + o, CY_MID - 18, 308 + o, CY_MID - 2, RED);
+            }
+          }
+
+          // ---- 4 kolumny dziennych energii [kWh] (większe czcionki: f_small / f_med) ----
+          // Kolumny: Produkcja PV | Zużycie | Z sieci | Do sieci
+          if (!id(bright_mode)) {
+            float e_pv = id(s_pv_today).state;
+            float e_load = id(s_load_today).state;
+            float e_imp = id(s_grid_imp_today).state;
+            float e_exp = id(s_grid_exp_today).state;
+            const int col_x[4] = {60, 180, 300, 420};   // środki kolumn
+            const char *col_lbl[4] = {"Produkcja PV", "Zużycie", "Z sieci", "Do sieci"};
+            float col_val[4] = {e_pv, e_load, e_imp, e_exp};
+            for (int i = 0; i < 4; i++) {
+              it.printf(col_x[i], Y_DL, id(f_small), DARK, TextAlign::CENTER, "%s", col_lbl[i]);
+              if (std::isnan(col_val[i])) {
+                it.printf(col_x[i], Y_DV, id(f_med), GREEN, TextAlign::CENTER, "-- kWh");
+              } else {
+                it.printf(col_x[i], Y_DV, id(f_med), GREEN, TextAlign::CENTER, "%.2f kWh", col_val[i]);
+              }
+            }
+          }
+
+          // ---- pasek jasności (long-press enkodera >3 s; znika po 3 s bez ruchu) ----
+          if (id(bright_mode)) {
+            int pct = id(bl_pct);
+            const Color W(255, 255, 255);
+            it.filled_rectangle(0, 270, 480, 50, Color(30, 30, 30));
+            it.printf(12, 274, id(f_small), W, TextAlign::TOP_LEFT, "Jasność ekranu");
+            it.printf(468, 274, id(f_small), W, TextAlign::TOP_RIGHT, "%d%%", pct);
+            it.rectangle(12, 296, 456, 16, W);
+            int fw = (int) (452 * pct / 100);
+            if (fw > 0) it.filled_rectangle(14, 298, fw, 12, Color(255, 190, 0));
+            for (int k = 1; k < 5; k++) it.line(12 + k * 456 / 5, 296, 12 + k * 456 / 5, 311, W);
+          }
+
+      # ===================================================== MAGAZYN LFP_1: PRZEGLAD
+      - id: page_m1_overview
+        lambda: |-
+          const int mag = 1;
+          std::string time_s = id(m1_time).state;
+          const char *time_txt = id(m1_time).has_state() ? time_s.c_str() : "--";
+          int st_chg = id(m1_chg).has_state() ? (id(m1_chg).state ? 1 : 0) : -1;
+          int st_dchg = id(m1_dchg).has_state() ? (id(m1_dchg).state ? 1 : 0) : -1;
+          int st_bal = id(m1_bal).has_state() ? (id(m1_bal).state ? 1 : 0) : -1;
+          float tv = id(m1_tv).state;
+          float pw = id(m1_pw).state;
+          float cap_set = id(m1_cap_set).state;
+          float cyc_cap = id(m1_cyc_cap).state;
+          float avg_cell = id(m1_avg_cell).state;
+          float bal_cur = id(m1_bal_cur).state;
+          float min_cell = id(m1_min_cell).state;
+          float t1 = id(m1_t1).state;
+          float t2 = id(m1_t2).state;
+          float cur = id(m1_cur).state;
+          float soc = id(m1_soc).state;
+          float rem = id(m1_rem).state;
+          float cyc_cnt = id(m1_cyc_cnt).state;
+          float delta = id(m1_delta).state;
+          float mos = id(m1_mos).state;
+          float max_cell = id(m1_max_cell).state;
+          float t3 = id(m1_t3).state;
+          float t4 = id(m1_t4).state;
+          const Color BG(168, 226, 238);
+          const Color DARK(40, 40, 40);
+          const Color VAL(0, 120, 45);
+          const Color OFFC(205, 30, 30);
+          const Color TITLE(185, 105, 0);
+          it.fill(BG);
+          char b[40];
+          it.printf(8, 1, id(f_big), TITLE, TextAlign::TOP_LEFT, "LFP_%d", mag);
+          it.printf(472, 5, id(f_med), DARK, TextAlign::TOP_RIGHT, "Time: %s", time_txt);
+          // stany CHG / DCHG / BAL
+          const char *st_names[3] = {"CHG:", "DCHG:", "BAL:"};
+          int st_vals[3] = {st_chg, st_dchg, st_bal};
+          for (int i = 0; i < 3; i++) {
+            int cx = 84 + i * 156;
+            Color c = st_vals[i] == 1 ? VAL : OFFC;
+            const char *t = st_vals[i] == 1 ? "ON" : (st_vals[i] == 0 ? "OFF" : "--");
+            it.printf(cx - 4, 34, id(f_med), DARK, TextAlign::TOP_RIGHT, "%s", st_names[i]);
+            it.printf(cx + 2, 34, id(f_med), c, TextAlign::TOP_LEFT, "%s", t);
+          }
+          it.line(6, 58, 474, 58, DARK);
+          // duże wartości: napięcie i prąd
+          if (std::isnan(tv)) snprintf(b, sizeof(b), "-- V"); else snprintf(b, sizeof(b), "%.2f V", tv);
+          it.printf(120, 60, id(f_huge), VAL, TextAlign::TOP_CENTER, "%s", b);
+          if (std::isnan(cur)) snprintf(b, sizeof(b), "-- A"); else snprintf(b, sizeof(b), "%.2f A", cur);
+          it.printf(360, 60, id(f_huge), VAL, TextAlign::TOP_CENTER, "%s", b);
+          struct Row { const char *label; const char *f; float v; };
+          Row rows_l[8] = {{"Bat Power:", "%.0f W", pw}, {"Bat Capacity:", "%.0f Ah", cap_set}, {"Cyc Cap:", "%.2f Ah", cyc_cap},
+                         {"Ave. Cell V:", "%.3f V", avg_cell}, {"Balance Cur.:", "%.2f A", bal_cur},
+                         {"Min. Vol. Cell:", "%.0f", min_cell}, {"Bat T1:", "%.1f °C", t1}, {"Bat T2:", "%.1f °C", t2}};
+          Row rows_r[8] = {{"SOC:", "%.0f %%", soc}, {"Rem Cap:", "%.2f Ah", rem}, {"Cyc Count:", "%.0f", cyc_cnt},
+                          {"Delta Cell V:", "%.3f V", delta}, {"MOS Temp.:", "%.1f °C", mos},
+                          {"Max. Vol. Cell:", "%.0f", max_cell}, {"Bat T3:", "%.1f °C", t3}, {"Bat T4:", "%.1f °C", t4}};
+          for (int i = 0; i < 8; i++) {
+            int y = 102 + i * 27;
+            it.printf(6, y, id(f_med), DARK, TextAlign::TOP_LEFT, "%s", rows_l[i].label);
+            if (std::isnan(rows_l[i].v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), rows_l[i].f, rows_l[i].v);
+            it.printf(234, y, id(f_med), VAL, TextAlign::TOP_RIGHT, "%s", b);
+            it.printf(246, y, id(f_med), DARK, TextAlign::TOP_LEFT, "%s", rows_r[i].label);
+            if (std::isnan(rows_r[i].v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), rows_r[i].f, rows_r[i].v);
+            it.printf(474, y, id(f_med), VAL, TextAlign::TOP_RIGHT, "%s", b);
+          }
+
+          if (id(bright_mode)) {
+            int pct = id(bl_pct);
+            const Color W(255, 255, 255);
+            it.filled_rectangle(0, 270, 480, 50, Color(30, 30, 30));
+            it.printf(12, 274, id(f_small), W, TextAlign::TOP_LEFT, "Jasność ekranu");
+            it.printf(468, 274, id(f_small), W, TextAlign::TOP_RIGHT, "%d%%", pct);
+            it.rectangle(12, 296, 456, 16, W);
+            int fw = (int) (452 * pct / 100);
+            if (fw > 0) it.filled_rectangle(14, 298, fw, 12, Color(255, 190, 0));
+            for (int k = 1; k < 5; k++) it.line(12 + k * 456 / 5, 296, 12 + k * 456 / 5, 311, W);
+          }
+
+      # ===================================================== MAGAZYN LFP_1: OGNIWA 1-16
+      - id: page_m1_cells
+        lambda: |-
+          const int mag = 1;
+          float max_cell = id(m1_max_cell).state;
+          float min_cell = id(m1_min_cell).state;
+          float cv[16] = {id(m1_cv1).state, id(m1_cv2).state, id(m1_cv3).state, id(m1_cv4).state, id(m1_cv5).state, id(m1_cv6).state, id(m1_cv7).state, id(m1_cv8).state, id(m1_cv9).state, id(m1_cv10).state, id(m1_cv11).state, id(m1_cv12).state, id(m1_cv13).state, id(m1_cv14).state, id(m1_cv15).state, id(m1_cv16).state};
+          float cr[16] = {id(m1_cr1).state, id(m1_cr2).state, id(m1_cr3).state, id(m1_cr4).state, id(m1_cr5).state, id(m1_cr6).state, id(m1_cr7).state, id(m1_cr8).state, id(m1_cr9).state, id(m1_cr10).state, id(m1_cr11).state, id(m1_cr12).state, id(m1_cr13).state, id(m1_cr14).state, id(m1_cr15).state, id(m1_cr16).state};
+          const Color BG(168, 226, 238);
+          const Color DARK(40, 40, 40);
+          const Color TITLE(185, 105, 0);
+          const Color MAXC(30, 110, 190);
+          const Color MINC(205, 30, 30);
+          it.fill(BG);
+          char b[48];
+          it.printf(8, 3, id(f_med), TITLE, TextAlign::TOP_LEFT, "LFP_%d ogniwa: V / Ω", mag);
+          it.printf(472, 3, id(f_med), MINC, TextAlign::TOP_RIGHT, "MIN");
+          it.printf(414, 3, id(f_med), MAXC, TextAlign::TOP_RIGHT, "MAX");
+          it.line(6, 29, 474, 29, DARK);
+          for (int i = 0; i < 16; i++) {
+            int col = i / 8, row = i % 8;
+            int x = 8 + col * 240, y = 34 + row * 35;
+            Color c = DARK;
+            if (!std::isnan(max_cell) && (int) max_cell == i + 1) c = MAXC;
+            else if (!std::isnan(min_cell) && (int) min_cell == i + 1) c = MINC;
+            char v[12], r[12];
+            if (std::isnan(cv[i])) snprintf(v, sizeof(v), "--"); else snprintf(v, sizeof(v), "%.3f", cv[i]);
+            if (std::isnan(cr[i])) snprintf(r, sizeof(r), "--"); else snprintf(r, sizeof(r), "%.3f", cr[i]);
+            snprintf(b, sizeof(b), "%02d. %s / %s", i + 1, v, r);
+            it.printf(x, y, id(f_big), c, TextAlign::TOP_LEFT, "%s", b);
+          }
+
+          if (id(bright_mode)) {
+            int pct = id(bl_pct);
+            const Color W(255, 255, 255);
+            it.filled_rectangle(0, 270, 480, 50, Color(30, 30, 30));
+            it.printf(12, 274, id(f_small), W, TextAlign::TOP_LEFT, "Jasność ekranu");
+            it.printf(468, 274, id(f_small), W, TextAlign::TOP_RIGHT, "%d%%", pct);
+            it.rectangle(12, 296, 456, 16, W);
+            int fw = (int) (452 * pct / 100);
+            if (fw > 0) it.filled_rectangle(14, 298, fw, 12, Color(255, 190, 0));
+            for (int k = 1; k < 5; k++) it.line(12 + k * 456 / 5, 296, 12 + k * 456 / 5, 311, W);
+          }
+
+      # ===================================================== MAGAZYN LFP_2: PRZEGLAD
+      - id: page_m2_overview
+        lambda: |-
+          const int mag = 2;
+          std::string time_s = id(m2_time).state;
+          const char *time_txt = id(m2_time).has_state() ? time_s.c_str() : "--";
+          int st_chg = id(m2_chg).has_state() ? (id(m2_chg).state ? 1 : 0) : -1;
+          int st_dchg = id(m2_dchg).has_state() ? (id(m2_dchg).state ? 1 : 0) : -1;
+          int st_bal = id(m2_bal).has_state() ? (id(m2_bal).state ? 1 : 0) : -1;
+          float tv = id(m2_tv).state;
+          float pw = id(m2_pw).state;
+          float cap_set = id(m2_cap_set).state;
+          float cyc_cap = id(m2_cyc_cap).state;
+          float avg_cell = id(m2_avg_cell).state;
+          float bal_cur = id(m2_bal_cur).state;
+          float min_cell = id(m2_min_cell).state;
+          float t1 = id(m2_t1).state;
+          float t2 = id(m2_t2).state;
+          float cur = id(m2_cur).state;
+          float soc = id(m2_soc).state;
+          float rem = id(m2_rem).state;
+          float cyc_cnt = id(m2_cyc_cnt).state;
+          float delta = id(m2_delta).state;
+          float mos = id(m2_mos).state;
+          float max_cell = id(m2_max_cell).state;
+          float t3 = id(m2_t3).state;
+          float t4 = id(m2_t4).state;
+          const Color BG(168, 226, 238);
+          const Color DARK(40, 40, 40);
+          const Color VAL(0, 120, 45);
+          const Color OFFC(205, 30, 30);
+          const Color TITLE(185, 105, 0);
+          it.fill(BG);
+          char b[40];
+          it.printf(8, 1, id(f_big), TITLE, TextAlign::TOP_LEFT, "LFP_%d", mag);
+          it.printf(472, 5, id(f_med), DARK, TextAlign::TOP_RIGHT, "Time: %s", time_txt);
+          // stany CHG / DCHG / BAL
+          const char *st_names[3] = {"CHG:", "DCHG:", "BAL:"};
+          int st_vals[3] = {st_chg, st_dchg, st_bal};
+          for (int i = 0; i < 3; i++) {
+            int cx = 84 + i * 156;
+            Color c = st_vals[i] == 1 ? VAL : OFFC;
+            const char *t = st_vals[i] == 1 ? "ON" : (st_vals[i] == 0 ? "OFF" : "--");
+            it.printf(cx - 4, 34, id(f_med), DARK, TextAlign::TOP_RIGHT, "%s", st_names[i]);
+            it.printf(cx + 2, 34, id(f_med), c, TextAlign::TOP_LEFT, "%s", t);
+          }
+          it.line(6, 58, 474, 58, DARK);
+          // duże wartości: napięcie i prąd
+          if (std::isnan(tv)) snprintf(b, sizeof(b), "-- V"); else snprintf(b, sizeof(b), "%.2f V", tv);
+          it.printf(120, 60, id(f_huge), VAL, TextAlign::TOP_CENTER, "%s", b);
+          if (std::isnan(cur)) snprintf(b, sizeof(b), "-- A"); else snprintf(b, sizeof(b), "%.2f A", cur);
+          it.printf(360, 60, id(f_huge), VAL, TextAlign::TOP_CENTER, "%s", b);
+          struct Row { const char *label; const char *f; float v; };
+          Row rows_l[8] = {{"Bat Power:", "%.0f W", pw}, {"Bat Capacity:", "%.0f Ah", cap_set}, {"Cyc Cap:", "%.2f Ah", cyc_cap},
+                         {"Ave. Cell V:", "%.3f V", avg_cell}, {"Balance Cur.:", "%.2f A", bal_cur},
+                         {"Min. Vol. Cell:", "%.0f", min_cell}, {"Bat T1:", "%.1f °C", t1}, {"Bat T2:", "%.1f °C", t2}};
+          Row rows_r[8] = {{"SOC:", "%.0f %%", soc}, {"Rem Cap:", "%.2f Ah", rem}, {"Cyc Count:", "%.0f", cyc_cnt},
+                          {"Delta Cell V:", "%.3f V", delta}, {"MOS Temp.:", "%.1f °C", mos},
+                          {"Max. Vol. Cell:", "%.0f", max_cell}, {"Bat T3:", "%.1f °C", t3}, {"Bat T4:", "%.1f °C", t4}};
+          for (int i = 0; i < 8; i++) {
+            int y = 102 + i * 27;
+            it.printf(6, y, id(f_med), DARK, TextAlign::TOP_LEFT, "%s", rows_l[i].label);
+            if (std::isnan(rows_l[i].v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), rows_l[i].f, rows_l[i].v);
+            it.printf(234, y, id(f_med), VAL, TextAlign::TOP_RIGHT, "%s", b);
+            it.printf(246, y, id(f_med), DARK, TextAlign::TOP_LEFT, "%s", rows_r[i].label);
+            if (std::isnan(rows_r[i].v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), rows_r[i].f, rows_r[i].v);
+            it.printf(474, y, id(f_med), VAL, TextAlign::TOP_RIGHT, "%s", b);
+          }
+
+          if (id(bright_mode)) {
+            int pct = id(bl_pct);
+            const Color W(255, 255, 255);
+            it.filled_rectangle(0, 270, 480, 50, Color(30, 30, 30));
+            it.printf(12, 274, id(f_small), W, TextAlign::TOP_LEFT, "Jasność ekranu");
+            it.printf(468, 274, id(f_small), W, TextAlign::TOP_RIGHT, "%d%%", pct);
+            it.rectangle(12, 296, 456, 16, W);
+            int fw = (int) (452 * pct / 100);
+            if (fw > 0) it.filled_rectangle(14, 298, fw, 12, Color(255, 190, 0));
+            for (int k = 1; k < 5; k++) it.line(12 + k * 456 / 5, 296, 12 + k * 456 / 5, 311, W);
+          }
+
+      # ===================================================== MAGAZYN LFP_2: OGNIWA 1-16
+      - id: page_m2_cells
+        lambda: |-
+          const int mag = 2;
+          float max_cell = id(m2_max_cell).state;
+          float min_cell = id(m2_min_cell).state;
+          float cv[16] = {id(m2_cv1).state, id(m2_cv2).state, id(m2_cv3).state, id(m2_cv4).state, id(m2_cv5).state, id(m2_cv6).state, id(m2_cv7).state, id(m2_cv8).state, id(m2_cv9).state, id(m2_cv10).state, id(m2_cv11).state, id(m2_cv12).state, id(m2_cv13).state, id(m2_cv14).state, id(m2_cv15).state, id(m2_cv16).state};
+          float cr[16] = {id(m2_cr1).state, id(m2_cr2).state, id(m2_cr3).state, id(m2_cr4).state, id(m2_cr5).state, id(m2_cr6).state, id(m2_cr7).state, id(m2_cr8).state, id(m2_cr9).state, id(m2_cr10).state, id(m2_cr11).state, id(m2_cr12).state, id(m2_cr13).state, id(m2_cr14).state, id(m2_cr15).state, id(m2_cr16).state};
+          const Color BG(168, 226, 238);
+          const Color DARK(40, 40, 40);
+          const Color TITLE(185, 105, 0);
+          const Color MAXC(30, 110, 190);
+          const Color MINC(205, 30, 30);
+          it.fill(BG);
+          char b[48];
+          it.printf(8, 3, id(f_med), TITLE, TextAlign::TOP_LEFT, "LFP_%d ogniwa: V / Ω", mag);
+          it.printf(472, 3, id(f_med), MINC, TextAlign::TOP_RIGHT, "MIN");
+          it.printf(414, 3, id(f_med), MAXC, TextAlign::TOP_RIGHT, "MAX");
+          it.line(6, 29, 474, 29, DARK);
+          for (int i = 0; i < 16; i++) {
+            int col = i / 8, row = i % 8;
+            int x = 8 + col * 240, y = 34 + row * 35;
+            Color c = DARK;
+            if (!std::isnan(max_cell) && (int) max_cell == i + 1) c = MAXC;
+            else if (!std::isnan(min_cell) && (int) min_cell == i + 1) c = MINC;
+            char v[12], r[12];
+            if (std::isnan(cv[i])) snprintf(v, sizeof(v), "--"); else snprintf(v, sizeof(v), "%.3f", cv[i]);
+            if (std::isnan(cr[i])) snprintf(r, sizeof(r), "--"); else snprintf(r, sizeof(r), "%.3f", cr[i]);
+            snprintf(b, sizeof(b), "%02d. %s / %s", i + 1, v, r);
+            it.printf(x, y, id(f_big), c, TextAlign::TOP_LEFT, "%s", b);
+          }
+
+          if (id(bright_mode)) {
+            int pct = id(bl_pct);
+            const Color W(255, 255, 255);
+            it.filled_rectangle(0, 270, 480, 50, Color(30, 30, 30));
+            it.printf(12, 274, id(f_small), W, TextAlign::TOP_LEFT, "Jasność ekranu");
+            it.printf(468, 274, id(f_small), W, TextAlign::TOP_RIGHT, "%d%%", pct);
+            it.rectangle(12, 296, 456, 16, W);
+            int fw = (int) (452 * pct / 100);
+            if (fw > 0) it.filled_rectangle(14, 298, fw, 12, Color(255, 190, 0));
+            for (int k = 1; k < 5; k++) it.line(12 + k * 456 / 5, 296, 12 + k * 456 / 5, 311, W);
+          }
